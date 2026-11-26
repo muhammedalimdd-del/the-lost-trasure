@@ -5,6 +5,8 @@ import {
   buildMissionObjectives,
   CLIMBABLE_LEDGES,
   computeCharacterLocomotionState,
+  computeSpatialAudioMix,
+  computeVehicleAudioParams,
   DEFAULT_SETTINGS,
   findNearbyClimbLedge,
   getTerrainHeight,
@@ -779,3 +781,38 @@ test('smooth spherical camera orbit wraps shortest angles, damps smoothly by smo
   });
   assert.ok(autoFollowing.targetYaw > 0.1 && autoFollowing.yaw > 0);
 });
+
+test('continuous Jeep and Boat audio curves scale with speed, throttle, and spatial proximity', () => {
+  // Inactive vehicle produces silent gain
+  const jeepOff = computeVehicleAudioParams('jeep', 0.8, 1, 0, false);
+  assert.equal(jeepOff.active, false);
+  assert.equal(jeepOff.engineGain, 0);
+  assert.equal(jeepOff.surfaceNoiseGain, 0);
+
+  // Jeep driving faster increases RPM, filter cutoff, and gravel tire sound; handbrake boosts tire scrub
+  const jeepIdle = computeVehicleAudioParams('jeep', 0, 0, 0, true);
+  const jeepFast = computeVehicleAudioParams('jeep', 0.9, 1, 0.5, true);
+  const jeepDrift = computeVehicleAudioParams('jeep', 0.8, 0, 0.8, true, true);
+  assert.ok(jeepIdle.engineGain > 0);
+  assert.ok(jeepFast.rpmFreq > jeepIdle.rpmFreq + 40);
+  assert.ok(jeepFast.filterCutoff > jeepIdle.filterCutoff + 300);
+  assert.ok(jeepFast.surfaceNoiseGain > jeepIdle.surfaceNoiseGain);
+  assert.ok(jeepDrift.surfaceNoiseGain > jeepIdle.surfaceNoiseGain + 0.1);
+
+  // Boat sailing faster ramps outboard motor pitch and bow wake spray
+  const boatIdle = computeVehicleAudioParams('boat', 0, 0, 0, true);
+  const boatFull = computeVehicleAudioParams('boat', 1.0, 1, 0.4, true);
+  assert.ok(boatFull.rpmFreq > boatIdle.rpmFreq + 50);
+  assert.ok(boatFull.surfaceNoiseGain > boatIdle.surfaceNoiseGain + 0.15);
+
+  // Spatial waterfalls & campfires attenuate smoothly with distance and muffle underwater
+  const nearWaterfall = computeSpatialAudioMix(5, 40, false);
+  const farWaterfall = computeSpatialAudioMix(80, 40, false);
+  const underwaterMix = computeSpatialAudioMix(5, 5, true);
+  assert.ok(nearWaterfall.waterfallGain > 0.15);
+  assert.equal(farWaterfall.waterfallGain, 0);
+  assert.equal(nearWaterfall.underwaterCutoff, 18000);
+  assert.ok(underwaterMix.underwaterCutoff <= 300);
+  assert.equal(underwaterMix.campfireGain, 0);
+});
+

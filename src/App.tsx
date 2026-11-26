@@ -521,7 +521,9 @@ export default function App() {
   }, []);
 
   const handleToggleMute = useCallback(() => {
-    handleUpdateSettings({ ...settings, muted: !settings.muted });
+    const nextMuted = !settings.muted;
+    if (!nextMuted) engineRef.current?.unlockAudio();
+    handleUpdateSettings({ ...settings, muted: nextMuted });
   }, [settings, handleUpdateSettings]);
 
   // Global keyboard shortcuts (Esc / P pause, I inventory, J chronicle, K achievements, M open-world map)
@@ -814,6 +816,7 @@ export default function App() {
           settings={settings}
           hasSavedGame={Boolean(savedGame)}
           onChange={handleUpdateSettings}
+          onPreviewSfx={(kind) => engineRef.current?.playSfxPreview(kind)}
           onClearSave={handleClearSave}
           onClose={() => setActiveModal('none')}
         />
@@ -823,6 +826,8 @@ export default function App() {
         <TemplePuzzleModal
           worldId={activePuzzleRegionId}
           collectedClueIds={hud.collectedClueIds}
+          onRingTurn={() => engineRef.current?.playPuzzleRingSound()}
+          onWrongAttempt={() => engineRef.current?.playPuzzleWrongSound()}
           onSolved={() => {
             setActiveModal('none');
             engineRef.current?.onPuzzleSolved(activePuzzleRegionId);

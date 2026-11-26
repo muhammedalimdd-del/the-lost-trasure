@@ -847,3 +847,115 @@ export function stepSmoothCameraOrbit(
     manualLookCooldown: cooldown,
   };
 }
+
+export interface VehicleAudioParams {
+  active: boolean;
+  rpmFreq: number;
+  harmonicFreq: number;
+  filterCutoff: number;
+  engineGain: number;
+  lfoRate: number;
+  surfaceNoiseGain: number;
+  surfaceFilterFreq: number;
+}
+
+/**
+ * Pure sound synthesis curve for continuous Overland 4x4 Jeep & Expedition Motor Boat engines,
+ * tire gravel/skid noise, and ocean/river bow wake splash.
+ */
+export function computeVehicleAudioParams(
+  kind: 'jeep' | 'boat',
+  speedRatio: number,
+  throttleAbs: number,
+  steerAbs: number,
+  active: boolean,
+  handbrake = false
+): VehicleAudioParams {
+  if (!active) {
+    return {
+      active: false,
+      rpmFreq: kind === 'jeep' ? 40 : 52,
+      harmonicFreq: kind === 'jeep' ? 80 : 104,
+      filterCutoff: 150,
+      engineGain: 0,
+      lfoRate: 8,
+      surfaceNoiseGain: 0,
+      surfaceFilterFreq: 600,
+    };
+  }
+  const spd = clamp(Math.abs(speedRatio), 0, 1.25);
+  const thr = clamp(Math.abs(throttleAbs), 0, 1);
+  const str = clamp(Math.abs(steerAbs), 0, 1);
+
+  if (kind === 'jeep') {
+    const load = clamp(spd * 0.78 + thr * 0.32, 0, 1.15);
+    const rpmFreq = 38 + load * 66;
+    const harmonicFreq = rpmFreq * 2.02;
+    const filterCutoff = 175 + load * 520;
+    const engineGain = 0.085 + spd * 0.085 + thr * 0.045;
+    const lfoRate = 8.5 + load * 19;
+    const skidBoost = (str > 0.35 && spd > 0.35 ? str * spd * 0.09 : 0) + (handbrake && spd > 0.2 ? 0.12 : 0);
+    const surfaceNoiseGain = clamp(spd * 0.14 + skidBoost, 0, 0.28);
+    const surfaceFilterFreq = 680 + spd * 640 + (handbrake ? 420 : 0);
+    return {
+      active: true,
+      rpmFreq,
+      harmonicFreq,
+      filterCutoff,
+      engineGain,
+      lfoRate,
+      surfaceNoiseGain,
+      surfaceFilterFreq,
+    };
+  }
+
+  // Expedition Motor Boat: outboard motor hum + rushing hull wake water spray
+  const load = clamp(spd * 0.8 + thr * 0.28, 0, 1.15);
+  const rpmFreq = 52 + load * 88;
+  const harmonicFreq = rpmFreq * 1.98;
+  const filterCutoff = 220 + load * 620;
+  const engineGain = 0.075 + spd * 0.08 + thr * 0.04;
+  const lfoRate = 11 + load * 22;
+  const turnSpray = str * spd * 0.065;
+  const surfaceNoiseGain = clamp(0.025 + spd * 0.19 + turnSpray, 0, 0.3);
+  const surfaceFilterFreq = 580 + spd * 1150;
+  return {
+    active: true,
+    rpmFreq,
+    harmonicFreq,
+    filterCutoff,
+    engineGain,
+    lfoRate,
+    surfaceNoiseGain,
+    surfaceFilterFreq,
+  };
+}
+
+export interface SpatialAudioMix {
+  waterfallGain: number;
+  campfireGain: number;
+  underwaterCutoff: number;
+}
+
+/**
+ * Pure spatial attenuation for nearby waterfalls, campfires, and underwater acoustic muffling.
+ */
+export function computeSpatialAudioMix(
+  nearestWaterfallDist: number,
+  nearestCampfireDist: number,
+  isUnderwater: boolean
+): SpatialAudioMix {
+  const wfNorm = clamp(1 - nearestWaterfallDist / 58, 0, 1);
+  const waterfallGain = wfNorm * wfNorm * (isUnderwater ? 0.06 : 0.24);
+
+  const cfNorm = clamp(1 - nearestCampfireDist / 26, 0, 1);
+  const campfireGain = isUnderwater ? 0 : cfNorm * cfNorm * 0.13;
+
+  const underwaterCutoff = isUnderwater ? 260 : 18000;
+  return {
+    waterfallGain,
+    campfireGain,
+    underwaterCutoff,
+  };
+}
+

@@ -7,6 +7,8 @@ import { validateTemplePuzzle } from '../game/rules';
 interface TemplePuzzleModalProps {
   worldId: WorldId;
   collectedClueIds: string[];
+  onRingTurn?: () => void;
+  onWrongAttempt?: () => void;
   onSolved: () => void;
   onClose: () => void;
 }
@@ -97,6 +99,8 @@ const GlyphIcon: React.FC<{ id: PuzzleGlyphId; className?: string }> = ({ id, cl
 export const TemplePuzzleModal: React.FC<TemplePuzzleModalProps> = ({
   worldId,
   collectedClueIds,
+  onRingTurn,
+  onWrongAttempt,
   onSolved,
   onClose,
 }) => {
@@ -106,6 +110,7 @@ export const TemplePuzzleModal: React.FC<TemplePuzzleModalProps> = ({
 
   const cycleRing = (index: 0 | 1 | 2) => {
     setFeedback(null);
+    onRingTurn?.();
     setRings((prev) => {
       const next: [number, number, number] = [...prev];
       next[index] = (next[index] + 1) % GLYPHS.length;
@@ -122,6 +127,7 @@ export const TemplePuzzleModal: React.FC<TemplePuzzleModalProps> = ({
     if (validateTemplePuzzle(selection, worldId)) {
       onSolved();
     } else {
+      onWrongAttempt?.();
       setFeedback('The stone monolith trembles, but the three ancient rings do not align. Check your collected clues.');
     }
   };

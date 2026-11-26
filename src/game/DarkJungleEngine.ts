@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { AdventureAudio } from './audio';
+import { AdventureAudio, SfxPreviewKind } from './audio';
 import {
   AdventurerRig,
   BoatRig,
@@ -64,6 +64,7 @@ import {
   clamp,
   CLIMBABLE_LEDGES,
   computeCharacterLocomotionState,
+  computeSpatialAudioMix,
   findNearbyClimbLedge,
   getTerrainHeight,
   getZoneName,
@@ -263,7 +264,13 @@ export class DarkJungleEngine {
   private npcRig: NpcRig | null = null;
   private villageNpcs: Map<NpcId, { rig: NpcRig; x: number; z: number }> = new Map();
   private baseCampTableRing: THREE.Mesh | null = null;
-  private waterfalls: Array<{ curtain: THREE.Mesh; foamRing: THREE.Mesh; mistGroup: THREE.Group }> = [];
+  private waterfalls: Array<{
+    x: number;
+    z: number;
+    curtain: THREE.Mesh;
+    foamRing: THREE.Mesh;
+    mistGroup: THREE.Group;
+  }> = [];
   private underwaterSites: Map<
     string,
     { group: THREE.Group; artifactMesh: THREE.Group; beaconMesh: THREE.Mesh }
@@ -285,9 +292,17 @@ export class DarkJungleEngine {
   private jeepYaw = JEEP_INITIAL_POS.yaw;
   private jeepSpeed = 0;
   private jeepSteerAngle = 0;
+  private jeepThrottleAbs = 0;
+  private jeepSteerAbs = 0;
+  private jeepHandbrake = false;
+  private vehicleBumpCooldown = 0;
 
   private boats: BoatInstance[] = [];
   private activeBoatIndex = 0;
+  private boatThrottleAbs = 0;
+  private boatSteerAbs = 0;
+  private boatHandbrake = false;
+  private wasUnderwater = false;
 
   private activeVehicle: VehicleType = 'none';
   private engineSoundTimer = 0;
@@ -855,7 +870,13 @@ export class DarkJungleEngine {
       rig.group.position.set(wf.x, WATER_LEVEL - 0.1, wf.z);
       rig.group.rotation.y = wf.yaw;
       this.worldGroup.add(rig.group);
-      this.waterfalls.push({ curtain: rig.curtain, foamRing: rig.foamRing, mistGroup: rig.mistGroup });
+      this.waterfalls.push({
+        x: wf.x,
+        z: wf.z,
+        curtain: rig.curtain,
+        foamRing: rig.foamRing,
+        mistGroup: rig.mistGroup,
+      });
     }
 
     // D. 3 Underwater Ruins / Shipwreck / Coral Cavern Artifact Sites on the ocean seabed
@@ -1855,6 +1876,7 @@ export class DarkJungleEngine {
 
   public buyOrEquipGear(gearId: EquipmentId): { ok: boolean; message: string } {
     const spec = getEquipmentSpec(gearId);
+    let boughtNew = false;
     if (!this.ownedGear.has(gearId)) {
       if (this.relicGold < spec.costGold) {
         const msg = `Need ${spec.costGold} Relic Gold to unlock ${spec.name}.`;
@@ -1863,9 +1885,11 @@ export class DarkJungleEngine {
       }
       this.relicGold -= spec.costGold;
       this.ownedGear.add(gearId);
+      boughtNew = true;
     }
     this.equippedGear = gearId;
-    this.audio.playClueChime();
+    this.audio.playGearEquip();
+    if (boughtNew) this.audio.playGoldCoin();
     const msg = `Equipped ${spec.name} (${spec.tagline}).`;
     this.showBanner(msg, 2.8);
     this.emitHud();
@@ -1875,7 +1899,7 @@ export class DarkJungleEngine {
   public selectSquadRole(roleId: SquadRoleId): void {
     this.selectedRole = roleId;
     const role = getSquadCharacter(roleId);
-    this.audio.playClueChime();
+    this.audio.playGearEquip();
     this.showBanner(`Active Role: ${role.name} (${role.roleTitle}) — ${role.abilityName}`, 3.4);
     this.emitHud();
   }
@@ -1891,6 +1915,7 @@ export class DarkJungleEngine {
     const goldEarned = added * 35;
     if (added > 0) {
       this.relicGold += goldEarned;
+      this.audio.playGoldCoin();
       this.audio.playVictoryFanfare();
       this.showBanner(`Stored ${added} Artifact${added > 1 ? 's' : ''} in Base Camp Vault (+${goldEarned} Gold)`, 3.4);
       this.emitHud();
@@ -1911,7 +1936,7 @@ export class DarkJungleEngine {
     this.relicGold -= cost;
     if (kind === 'jeep') this.jeepUpgraded = true;
     else this.boatUpgraded = true;
-    this.audio.playVictoryFanfare();
+    this.audio.playVehicleUpgrade();
     const msg =
       kind === 'jeep'
         ? 'Overland 4x4 Jeep Upgraded (+25% Top Speed & Torque)!'
@@ -1932,7 +1957,7 @@ export class DarkJungleEngine {
       this.boats[0].yaw = BOAT_INITIAL_POS.yaw;
       this.boats[0].speed = 0;
       this.syncVehicleTransforms(0);
-      this.audio.playClueChime();
+      this.audio.playJeepHorn();
       this.showBanner('Overland Jeep & Emerald Cove Boat prepped at staging bays', 3.0);
       this.emitHud();
     }
@@ -1948,8 +1973,11 @@ export class DarkJungleEngine {
       const roleMult = getSquadCharacter(this.selectedRole).goldBonusMult;
       reward = Math.round(mystery.rewardGold * roleMult);
       this.relicGold += reward;
+      this.audio.playClueChime();
       this.audio.playVictoryFanfare();
       this.showBanner(`Mystery Solved: ${mystery.unlockedLocationName} (+${reward} Gold)`, 4.0);
+    } else {
+      this.audio.playWaypointPing();
     }
     this.activeWaypoint = {
       id: `wp_mystery_${mystery.id}`,
@@ -1992,9 +2020,11 @@ export class DarkJungleEngine {
     if (offer.kind === 'equipment' && offer.equipmentId) {
       this.ownedGear.add(offer.equipmentId);
       this.equippedGear = offer.equipmentId;
+      this.audio.playGearEquip();
     } else if (offer.kind === 'vehicle_upgrade' && offer.vehicleKind) {
       if (offer.vehicleKind === 'jeep') this.jeepUpgraded = true;
       else this.boatUpgraded = true;
+      this.audio.playVehicleUpgrade();
     } else if (offer.kind === 'clue_unlock' && offer.clueId) {
       this.discoveredClueIds.add(offer.clueId);
       this.collectedClueIds.add(offer.clueId);
@@ -2003,12 +2033,14 @@ export class DarkJungleEngine {
         shrine.tablet.visible = false;
         shrine.beacon.visible = false;
       }
+      this.audio.playClueChime();
     } else if (offer.kind === 'heal_elixir') {
       this.playerHealth = 100;
       this.playerEnergy = 100;
       this.playerOxygen = 100;
+      this.audio.playHealRestore();
     }
-    this.audio.playClueChime();
+    this.audio.playGoldCoin();
     this.showBanner(`Traded with ${npc.name}: ${offer.name}`, 3.0);
     this.checkAchievements();
     this.emitHud();
@@ -2042,6 +2074,7 @@ export class DarkJungleEngine {
     this.relicGold += gold;
     this.playerHealth = 100;
     this.playerEnergy = 100;
+    this.audio.playGoldCoin();
     this.audio.playVictoryFanfare();
     this.showBanner(`${npc.sideMissionTitle} Completed! +${gold} Relic Gold`, 3.6);
     this.checkAchievements();
@@ -2058,7 +2091,7 @@ export class DarkJungleEngine {
       this.playerZ,
       Date.now()
     );
-    this.audio.playClueChime();
+    this.audio.playTeamPing();
     this.showBanner(`Team Comms Ping: ${this.activeTeamPing.label} (${role.name})`, 2.6);
     this.emitHud();
   }
@@ -2066,11 +2099,30 @@ export class DarkJungleEngine {
   public setGpsWaypoint(wp: GpsWaypoint | null): void {
     this.activeWaypoint = wp;
     if (wp) {
+      this.audio.playWaypointPing();
       this.showBanner(`GPS Waypoint Set: ${wp.label}`, 2.8);
     } else {
       this.showBanner('GPS Waypoint Cleared', 2.0);
     }
     this.emitHud();
+  }
+
+  public playPuzzleRingSound(): void {
+    this.audio.unlockFromUserGesture();
+    this.audio.playPuzzleRingTurn();
+  }
+
+  public playPuzzleWrongSound(): void {
+    this.audio.unlockFromUserGesture();
+    this.audio.playPuzzleWrong();
+  }
+
+  public playSfxPreview(kind: SfxPreviewKind): void {
+    this.audio.playSfxPreview(kind);
+  }
+
+  public unlockAudio(): void {
+    this.audio.unlockFromUserGesture();
   }
 
   public setPaused(paused: boolean): void {
@@ -2144,6 +2196,7 @@ export class DarkJungleEngine {
   public acceptSideQuest(): void {
     this.talkedToNpc = true;
     this.sideQuestAccepted = true;
+    this.audio.playNpcGreet();
     this.showBanner('Side Quest Accepted: Shatter 3 Ancient Sealed Urns along the Jungle Road', 3.4);
     this.checkAchievements();
     this.emitHud();
@@ -2239,8 +2292,8 @@ export class DarkJungleEngine {
     if (prompt.type === 'board_jeep') {
       this.activeVehicle = 'jeep';
       this.jeepSpeed = 0;
-      this.showBanner('Driving Overland 4x4 Jeep — W/S Drive, A/D Steer, Space Brake, E Exit', 3.4);
-      this.audio.playVehicleEnginePulse('jeep', 0.4);
+      this.showBanner('Driving Overland 4x4 Jeep — W/S Drive, A/D Steer, G Horn, Space Brake, E Exit', 3.6);
+      this.audio.playJeepIgnition();
       this.emitHud();
       return;
     }
@@ -2251,7 +2304,7 @@ export class DarkJungleEngine {
       this.activeVehicle = 'boat';
       this.boats[this.activeBoatIndex].speed = 0;
       this.showBanner('Sailing Expedition Boat — W/S Throttle, A/D Rudder, E Disembark', 3.4);
-      this.audio.playVehicleEnginePulse('boat', 0.4);
+      this.audio.playBoatStart();
       this.emitHud();
       return;
     }
@@ -2281,6 +2334,7 @@ export class DarkJungleEngine {
 
     if (prompt.type === 'temple_puzzle' && prompt.regionId) {
       this.activePuzzleRegionId = prompt.regionId;
+      this.audio.playTempleLocked();
       this.callbacks.onOpenPuzzle(prompt.regionId);
       return;
     }
@@ -2293,7 +2347,7 @@ export class DarkJungleEngine {
     if (prompt.type === 'shrine_heal' || prompt.type === 'camp_rest') {
       this.playerHealth = 100;
       this.playerEnergy = 100;
-      this.audio.playClueChime();
+      this.audio.playHealRestore();
       this.spawnParticleBurst(this.playerX, this.playerY + 1.2, this.playerZ, 0x67e8a2, 16, 4.2, 0.2);
       this.showBanner('Rested at Expedition Hearth — Health & Energy Fully Restored', 2.8);
       this.emitHud();
@@ -2302,6 +2356,7 @@ export class DarkJungleEngine {
 
     if (prompt.type === 'npc_talk') {
       this.talkedToNpc = true;
+      this.audio.playNpcGreet();
       this.checkAchievements();
       this.callbacks.onOpenNpcDialogue(prompt.npcId ?? 'elena_vance');
       this.emitHud();
@@ -2309,6 +2364,7 @@ export class DarkJungleEngine {
     }
 
     if (prompt.type === 'base_camp_table') {
+      this.audio.playGearEquip();
       this.callbacks.onOpenBaseCamp();
       return;
     }
@@ -2325,7 +2381,7 @@ export class DarkJungleEngine {
           rig.artifactMesh.visible = false;
           rig.beaconMesh.visible = false;
         }
-        this.audio.playVictoryFanfare();
+        this.audio.playUnderwaterArtifact();
         this.spawnParticleBurst(site.x, this.playerY + 0.6, site.z, 0x5eead4, 22, 4.5, 0.22);
         this.showBanner(`Submerged Artifact Recovered: ${site.name} (+${gold} Relic Gold)`, 4.2);
         this.emitHud();
@@ -2339,7 +2395,7 @@ export class DarkJungleEngine {
       this.relicGold += gold;
       this.activeWorldEvent.completed = true;
       if (this.eventBeaconRig) this.eventBeaconRig.group.visible = false;
-      this.audio.playVictoryFanfare();
+      this.audio.playTreasureChestOpen();
       this.spawnParticleBurst(this.playerX, this.playerY + 1.4, this.playerZ, 0xfbbf24, 24, 5.5, 0.24);
       this.showBanner(`World Event Claimed: ${this.activeWorldEvent.title} (+${gold} Relic Gold)`, 4.0);
       this.activeWorldEvent = null;
@@ -2351,6 +2407,10 @@ export class DarkJungleEngine {
   private exitJeep(): void {
     this.activeVehicle = 'none';
     this.jeepSpeed = 0;
+    this.jeepThrottleAbs = 0;
+    this.jeepSteerAbs = 0;
+    this.jeepHandbrake = false;
+    this.audio.playVehicleExit('jeep');
     // Place player cleanly beside driver's side
     const sideX = Math.cos(this.jeepYaw) * 2.5;
     const sideZ = -Math.sin(this.jeepYaw) * 2.5;
@@ -2366,6 +2426,10 @@ export class DarkJungleEngine {
     const boat = this.boats[this.activeBoatIndex];
     this.activeVehicle = 'none';
     boat.speed = 0;
+    this.boatThrottleAbs = 0;
+    this.boatSteerAbs = 0;
+    this.boatHandbrake = false;
+    this.audio.playVehicleExit('boat');
     // Look for nearest dry shoreline within 9m so disembarking near docks/beaches lands on dry ground!
     let bestX = boat.x + 2.6;
     let bestZ = boat.z;
@@ -2424,7 +2488,7 @@ export class DarkJungleEngine {
     if (regionId === 'treasure_kingdom') {
       this.twistRevealed = true;
     }
-    this.audio.playVictoryFanfare();
+    this.audio.playTreasureChestOpen();
     this.checkAchievements();
 
     const next = getNextWorld(regionId);
@@ -2537,6 +2601,7 @@ export class DarkJungleEngine {
     if (res.newlyUnlocked.length > 0) {
       this.achievementToast = res.newlyUnlocked[0];
       this.achievementToastTimer = 4.2;
+      this.audio.playAchievementUnlock();
     }
   }
 
@@ -2591,6 +2656,9 @@ export class DarkJungleEngine {
       this.triggerInteract();
     } else if (code === 'KeyC' && !e.repeat && this.activeVehicle === 'none') {
       this.isCrouching = !this.isCrouching;
+      this.audio.playCrouchRustle();
+    } else if (code === 'KeyG' && !e.repeat && this.activeVehicle === 'jeep') {
+      this.audio.playJeepHorn();
     } else if (code === 'KeyF' && !e.repeat) {
       this.triggerFantasyAttack();
     } else if (code === 'KeyH' && !e.repeat) {
@@ -2772,8 +2840,50 @@ export class DarkJungleEngine {
     this.currentRegionId = getOpenWorldRegionAt(this.playerX, this.playerZ);
     if (this.currentRegionId !== prevRegion) {
       const nextWorld = getWorldById(this.currentRegionId);
+      this.audio.playRegionEnter();
       this.showBanner(`Entering ${nextWorld.name} — ${nextWorld.subtitle}`, 3.5);
     }
+
+    // Continuous Vehicle Engine/Wake Audio & Spatial Waterfall/Campfire/Underwater Mix
+    if (this.activeVehicle === 'jeep') {
+      this.audio.updateContinuousVehicleSound(
+        'jeep',
+        Math.abs(this.jeepSpeed) / 24.5,
+        this.jeepThrottleAbs,
+        this.jeepSteerAbs,
+        this.jeepHandbrake
+      );
+    } else if (this.activeVehicle === 'boat') {
+      const activeBoat = this.boats[this.activeBoatIndex];
+      this.audio.updateContinuousVehicleSound(
+        'boat',
+        Math.abs(activeBoat?.speed ?? 0) / 19.5,
+        this.boatThrottleAbs,
+        this.boatSteerAbs,
+        this.boatHandbrake
+      );
+    } else {
+      this.audio.updateContinuousVehicleSound('none', 0, 0, 0, false);
+    }
+
+    let nearestWaterfall = 999;
+    for (const wf of this.waterfalls) {
+      const d = Math.hypot(this.playerX - wf.x, this.playerZ - wf.z);
+      if (d < nearestWaterfall) nearestWaterfall = d;
+    }
+    let nearestCampfire = Math.hypot(this.playerX - ELENA_CAMP_POS.x, this.playerZ - ELENA_CAMP_POS.z);
+    for (const rt of this.regions.values()) {
+      const d = Math.hypot(this.playerX - rt.world.campX, this.playerZ - rt.world.campZ);
+      if (d < nearestCampfire) nearestCampfire = d;
+    }
+    const spatialMix = computeSpatialAudioMix(nearestWaterfall, nearestCampfire, this.isUnderwater);
+    this.audio.updateSpatialEnvironment(
+      this.currentRegionId,
+      spatialMix.waterfallGain,
+      spatialMix.campfireGain,
+      spatialMix.underwaterCutoff,
+      this.isUnderwater
+    );
 
     if (!this.hasExploredJungle && Math.hypot(this.playerX - OPEN_WORLD_SPAWN.x, this.playerZ - OPEN_WORLD_SPAWN.z) > 14) {
       this.hasExploredJungle = true;
@@ -2872,6 +2982,7 @@ export class DarkJungleEngine {
           this.eventBeaconRig.group.position.set(this.activeWorldEvent.x, ey, this.activeWorldEvent.z);
           this.eventBeaconRig.group.visible = true;
         }
+        this.audio.playWorldEventSpawn();
         this.showBanner(`Dynamic Event: ${this.activeWorldEvent.title} — Follow the Golden Sky-Beam!`, 4.2);
       }
     } else {
@@ -2931,8 +3042,17 @@ export class DarkJungleEngine {
     this.jeepX = col.x;
     this.jeepZ = col.z;
     this.jeepYaw = res.yaw;
+    this.vehicleBumpCooldown = Math.max(0, this.vehicleBumpCooldown - dt);
+    if (col.collided && Math.abs(res.speed) > 4.2 && this.vehicleBumpCooldown <= 0) {
+      this.vehicleBumpCooldown = 0.45;
+      this.audio.playVehicleBump(Math.min(1, Math.abs(res.speed) / 18));
+      this.cameraShake = Math.max(this.cameraShake, 0.22);
+    }
     this.jeepSpeed = col.collided ? res.speed * 0.35 : res.speed;
     this.jeepSteerAngle = THREE.MathUtils.lerp(this.jeepSteerAngle, -clamp(steer, -1, 1) * 0.42, dt * 10);
+    this.jeepThrottleAbs = Math.abs(clamp(throttle, -1, 1));
+    this.jeepSteerAbs = Math.abs(clamp(steer, -1, 1));
+    this.jeepHandbrake = handbrake;
 
     // Sync player seated inside Jeep
     this.playerX = this.jeepX;
@@ -2947,13 +3067,8 @@ export class DarkJungleEngine {
     // Flag smooth auto-follow camera alignment behind Jeep while driving
     this.playerIsTurningOrMoving = !this.isPointerDown && Math.abs(this.jeepSpeed) > 1.0;
 
-    // Engine pulse + dust kick-up
+    // Dust kick-up (continuous engine & gravel tire audio runs every frame in stepSimulation)
     const speedRatio = Math.abs(this.jeepSpeed) / 24.5;
-    this.engineSoundTimer -= dt;
-    if (this.engineSoundTimer <= 0 && speedRatio > 0.08) {
-      this.engineSoundTimer = 0.14;
-      this.audio.playVehicleEnginePulse('jeep', speedRatio);
-    }
     this.wakeParticleTimer -= dt;
     if (this.wakeParticleTimer <= 0 && speedRatio > 0.25) {
       this.wakeParticleTimer = 0.11;
@@ -3001,6 +3116,9 @@ export class DarkJungleEngine {
     boat.z = res.z;
     boat.yaw = res.yaw;
     boat.speed = res.speed;
+    this.boatThrottleAbs = Math.abs(clamp(throttle, -1, 1));
+    this.boatSteerAbs = Math.abs(clamp(steer, -1, 1));
+    this.boatHandbrake = handbrake;
 
     this.playerX = boat.x;
     this.playerZ = boat.z;
@@ -3013,12 +3131,8 @@ export class DarkJungleEngine {
 
     this.playerIsTurningOrMoving = !this.isPointerDown && Math.abs(boat.speed) > 0.9;
 
+    // Wake spray particles (continuous outboard motor & bow wake audio runs every frame in stepSimulation)
     const speedRatio = Math.abs(boat.speed) / 19.5;
-    this.engineSoundTimer -= dt;
-    if (this.engineSoundTimer <= 0 && speedRatio > 0.08) {
-      this.engineSoundTimer = 0.16;
-      this.audio.playVehicleEnginePulse('boat', speedRatio);
-    }
     this.wakeParticleTimer -= dt;
     if (this.wakeParticleTimer <= 0 && speedRatio > 0.18) {
       this.wakeParticleTimer = 0.09;
@@ -3176,15 +3290,27 @@ export class DarkJungleEngine {
       this.waterDepth = Math.max(0, WATER_LEVEL - this.playerY);
       this.isUnderwater = this.targetDiveDepth > 0.45 || this.playerY < WATER_LEVEL - 1.35;
 
-      // Underwater bubbles
+      // Underwater dive/surface sound transitions + bubbles
+      if (this.isUnderwater && !this.wasUnderwater) {
+        this.audio.playWaterDive();
+      } else if (!this.isUnderwater && this.wasUnderwater) {
+        this.audio.playWaterSurface();
+      }
+      this.wasUnderwater = this.isUnderwater;
+
       if (this.isUnderwater) {
         this.bubbleTimer -= dt;
         if (this.bubbleTimer <= 0) {
-          this.bubbleTimer = 0.28;
+          this.bubbleTimer = 0.72;
+          this.audio.playUnderwaterBubbles();
           this.spawnParticleBurst(this.playerX, this.playerY + 1.35, this.playerZ, 0xbef8ff, 3, 1.4, 0.12);
         }
       }
     } else {
+      if (this.wasUnderwater) {
+        this.wasUnderwater = false;
+        this.audio.playWaterSurface();
+      }
       this.playerVy -= 22.0 * dt;
       this.playerY += this.playerVy * dt;
       if (this.playerY <= floorY) {
@@ -3297,7 +3423,7 @@ export class DarkJungleEngine {
           this.guardiansDefeated++;
           const goldBonus = Math.round(65 * role.goldBonusMult);
           this.relicGold += goldBonus;
-          this.audio.playVictoryFanfare();
+          this.audio.playGuardianDefeat();
           this.showBanner(`${rt.world.monsterName} Defeated! (+${goldBonus} Relic Gold)`, 3.4);
           this.checkAchievements();
         }
@@ -3443,7 +3569,7 @@ export class DarkJungleEngine {
           this.damageTaken += dmg;
           this.playerHitFlash = 1.0;
           this.cameraShake = 0.4;
-          this.audio.playHitImpact(true);
+          this.audio.playPlayerHurt();
           if (this.playerHealth <= 0) {
             this.triggerGameOver(rt.world);
           }
@@ -3995,6 +4121,8 @@ export class DarkJungleEngine {
 
   private triggerGameOver(world: WorldDefinition): void {
     this.outcomeTriggered = true;
+    this.audio.updateContinuousVehicleSound('none', 0, 0, 0, false);
+    this.audio.playDefeatChord();
     const regionCluesFound = world.clues.filter((c) => this.collectedClueIds.has(c.id)).length;
     this.callbacks.onGameOver({
       result: 'defeat',

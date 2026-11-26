@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { CloudRain, Sliders, Trash2, Volume2, X } from 'lucide-react';
 import { GameSettings, GraphicsQualityPreset, WeatherMode } from '../game/types';
+import { SfxPreviewKind } from '../game/audio';
 
 interface SettingsModalProps {
   settings: GameSettings;
   hasSavedGame: boolean;
   onChange: (next: GameSettings) => void;
+  onPreviewSfx?: (kind: SfxPreviewKind) => void;
   onClearSave: () => void;
   onClose: () => void;
 }
@@ -23,6 +25,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   hasSavedGame,
   onChange,
+  onPreviewSfx,
   onClearSave,
   onClose,
 }) => {
@@ -293,6 +296,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
             </div>
+
+            {onPreviewSfx && (
+              <div className="pt-2 border-t border-[#c89e4c]/15 flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold tracking-wider text-[#b7ad96] uppercase mr-1">
+                  Test SFX:
+                </span>
+                {(
+                  [
+                    { id: 'jeep', label: 'Jeep Engine' },
+                    { id: 'boat', label: 'Boat Motor' },
+                    { id: 'temple_gate', label: 'Temple Gate' },
+                    { id: 'sword', label: 'Sword Slash' },
+                    { id: 'relic', label: 'Treasure Chest' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onPreviewSfx(item.id)}
+                    className="stone-btn rounded px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* CAMERA & PLATFORM CONTROLS */}
