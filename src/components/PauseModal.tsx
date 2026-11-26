@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { BookOpen, Check, Globe2, Home, Play, RotateCcw, Save, Settings, Trophy } from 'lucide-react';
+import { BookOpen, Check, Compass, Globe2, Home, Play, RotateCcw, Save, Settings, Trophy } from 'lucide-react';
 import { HudSnapshot } from '../game/types';
 
 interface PauseModalProps {
   hud: HudSnapshot;
   onResume: () => void;
+  onUnstuck?: () => void;
   onOpenChronicle: () => void;
   onOpenAchievements: () => void;
   onOpenWorldMap: () => void;
@@ -17,6 +18,7 @@ interface PauseModalProps {
 export const PauseModal: React.FC<PauseModalProps> = ({
   hud,
   onResume,
+  onUnstuck,
   onOpenChronicle,
   onOpenAchievements,
   onOpenWorldMap,
@@ -136,6 +138,17 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             <Settings className="h-4 w-4 text-[#d8b164]" />
             Settings
           </button>
+
+          {onUnstuck && (
+            <button
+              type="button"
+              onClick={onUnstuck}
+              className="stone-btn flex items-center justify-center gap-2 rounded-md px-5 py-2.5 text-sm font-semibold whitespace-nowrap"
+            >
+              <Compass className="h-4 w-4 text-[#58c483]" />
+              Unstuck to Nearest Camp
+            </button>
+          )}
 
           <button
             type="button"

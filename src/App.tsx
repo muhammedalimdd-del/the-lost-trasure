@@ -649,6 +649,11 @@ export default function App() {
         <PauseModal
           hud={hud}
           onResume={() => setScreen('playing')}
+          onUnstuck={() => {
+            engineRef.current?.unstuckToSafeCamp();
+            setActiveModal('none');
+            setScreen('playing');
+          }}
           onOpenChronicle={() => setActiveModal('chronicle')}
           onOpenAchievements={() => setActiveModal('achievements')}
           onOpenWorldMap={() => setActiveModal('worldmap')}

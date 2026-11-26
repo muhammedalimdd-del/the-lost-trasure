@@ -17,6 +17,7 @@ import {
   serializeSaveData,
   stepMonsterAi,
   stepSmoothCameraOrbit,
+  stepSmoothedFrameDelta,
   validateTemplePuzzle,
   wrapAngleRad,
 } from './rules';
@@ -815,4 +816,41 @@ test('continuous Jeep and Boat audio curves scale with speed, throttle, and spat
   assert.ok(underwaterMix.underwaterCutoff <= 300);
   assert.equal(underwaterMix.campfireGain, 0);
 });
+
+test('anti-stuck smoothness: frame delta rejects tab-switch spikes, multi-pass collisions clear corners, and vehicles slide along shorelines', () => {
+  // Tab-switch / GC spike (>120ms) is rejected cleanly without teleporting simulation
+  const afterSpike = stepSmoothedFrameDelta(1 / 60, 480);
+  assert.ok(Math.abs(afterSpike - 1 / 60) < 0.002, `Expected spike rejection near 16.6ms, got ${afterSpike}`);
+
+  // Smooth transition from 60fps toward 30fps without jarring step jumps
+  const blended = stepSmoothedFrameDelta(1 / 60, 33.3);
+  assert.ok(blended > 1 / 60 && blended < 0.03, `Expected low-pass blend, got ${blended}`);
+  assert.ok(stepSmoothedFrameDelta(0.016, 0) >= 0.004);
+  assert.ok(stepSmoothedFrameDelta(0.05, 110) <= 0.045);
+
+  // Multi-pass relaxation cleanly pushes player out of an overlapping 2-obstacle corner wedge
+  const cornerCircles = [
+    { x: -1.1, z: 0, radius: 1.2 },
+    { x: 1.1, z: 0, radius: 1.2 },
+  ];
+  const escaped = resolvePlayerCollisions(0, 0.35, 0.55, cornerCircles, []);
+  assert.equal(escaped.collided, true);
+  assert.ok(Math.hypot(escaped.x - cornerCircles[0].x, escaped.z - cornerCircles[0].z) >= 1.74);
+  assert.ok(Math.hypot(escaped.x - cornerCircles[1].x, escaped.z - cornerCircles[1].z) >= 1.74);
+
+  // Axis-separated shoreline sliding keeps Jeep moving along shore instead of freezing completely
+  const shoreSlide = stepVehicleKinematics({
+    kind: 'jeep',
+    x: JEEP_INITIAL_POS.x,
+    z: JEEP_INITIAL_POS.z,
+    yaw: Math.PI * 0.75,
+    speed: 12,
+    throttle: 1,
+    steer: 0,
+    handbrake: false,
+    dt: 0.1,
+  });
+  assert.ok(Math.hypot(shoreSlide.x - JEEP_INITIAL_POS.x, shoreSlide.z - JEEP_INITIAL_POS.z) > 0.5);
+});
+
 

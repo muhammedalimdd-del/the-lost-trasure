@@ -858,21 +858,57 @@ export function stepVehicleKinematics(input: VehiclePhysicsInput): VehiclePhysic
     speed *= 0.3;
   }
 
-  // Terrain / water domain rules: Jeep stays out of deep ocean; Boat stays in navigable water!
+  // Terrain / water domain rules with smooth axis-separated sliding so vehicles never get stuck on shores!
   if (isJeep) {
-    const terrainH = getOpenWorldTerrainHeight(finalX, finalZ);
-    if (isOpenWorldOceanChannel(finalX, finalZ) || terrainH < WATER_LEVEL - 0.85) {
+    const isJeepValid = (qx: number, qz: number) =>
+      !isOpenWorldOceanChannel(qx, qz) && getOpenWorldTerrainHeight(qx, qz) >= WATER_LEVEL - 0.85;
+
+    if (!isJeepValid(finalX, finalZ)) {
       blocked = true;
-      finalX = input.x;
-      finalZ = input.z;
-      speed = -speed * 0.25;
+      if (isJeepValid(finalX, input.z)) {
+        finalZ = input.z;
+        speed *= 0.82;
+      } else if (isJeepValid(input.x, finalZ)) {
+        finalX = input.x;
+        speed *= 0.82;
+      } else if (!isJeepValid(input.x, input.z)) {
+        // Emergency escape if Jeep ever landed in shallow surf: allow moving toward higher terrain
+        const curH = getOpenWorldTerrainHeight(input.x, input.z);
+        const nxtH = getOpenWorldTerrainHeight(finalX, finalZ);
+        if (nxtH <= curH) {
+          finalX = input.x;
+          finalZ = input.z;
+          speed = -speed * 0.2;
+        }
+      } else {
+        finalX = input.x;
+        finalZ = input.z;
+        speed = -speed * 0.22;
+      }
     }
   } else {
     if (!isOpenWorldBoatWater(finalX, finalZ)) {
       blocked = true;
-      finalX = input.x;
-      finalZ = input.z;
-      speed = -speed * 0.2;
+      if (isOpenWorldBoatWater(finalX, input.z)) {
+        finalZ = input.z;
+        speed *= 0.82;
+      } else if (isOpenWorldBoatWater(input.x, finalZ)) {
+        finalX = input.x;
+        speed *= 0.82;
+      } else if (!isOpenWorldBoatWater(input.x, input.z)) {
+        // Emergency escape if Boat ever nudged onto beach: allow moving toward deeper water
+        const curH = getOpenWorldTerrainHeight(input.x, input.z);
+        const nxtH = getOpenWorldTerrainHeight(finalX, finalZ);
+        if (nxtH >= curH) {
+          finalX = input.x;
+          finalZ = input.z;
+          speed = -speed * 0.2;
+        }
+      } else {
+        finalX = input.x;
+        finalZ = input.z;
+        speed = -speed * 0.2;
+      }
     }
   }
 

@@ -139,7 +139,8 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 /**
- * Resolves circle-vs-circle and circle-vs-AABB collisions with smooth wall sliding,
+ * Resolves circle-vs-circle and circle-vs-AABB collisions with multi-pass relaxation
+ * so corner wedges and overlapping obstacles always slide smoothly without snagging,
  * plus natural open-world perimeter clamping.
  */
 export function resolvePlayerCollisions(
@@ -154,52 +155,60 @@ export function resolvePlayerCollisions(
   let nz = z;
   let collided = false;
 
-  for (let i = 0; i < circles.length; i++) {
-    const c = circles[i];
-    const dx = nx - c.x;
-    const dz = nz - c.z;
-    const minDist = playerRadius + c.radius;
-    const distSq = dx * dx + dz * dz;
-    if (distSq < minDist * minDist) {
-      const dist = Math.sqrt(distSq);
-      if (dist > 0.0001) {
-        const push = minDist - dist;
-        nx += (dx / dist) * push;
-        nz += (dz / dist) * push;
-      } else {
-        nx += minDist;
-      }
-      collided = true;
-    }
-  }
+  for (let pass = 0; pass < 3; pass++) {
+    let passHit = false;
 
-  for (let i = 0; i < boxes.length; i++) {
-    const b = boxes[i];
-    if (b.active === false) continue;
-    const closestX = clamp(nx, b.minX, b.maxX);
-    const closestZ = clamp(nz, b.minZ, b.maxZ);
-    const dx = nx - closestX;
-    const dz = nz - closestZ;
-    const distSq = dx * dx + dz * dz;
-    if (distSq < playerRadius * playerRadius) {
-      const dist = Math.sqrt(distSq);
-      if (dist > 0.0001) {
-        const push = playerRadius - dist;
-        nx += (dx / dist) * push;
-        nz += (dz / dist) * push;
-      } else {
-        const leftPen = Math.abs(nx - b.minX);
-        const rightPen = Math.abs(b.maxX - nx);
-        const topPen = Math.abs(nz - b.minZ);
-        const bottomPen = Math.abs(b.maxZ - nz);
-        const minPen = Math.min(leftPen, rightPen, topPen, bottomPen);
-        if (minPen === leftPen) nx = b.minX - playerRadius;
-        else if (minPen === rightPen) nx = b.maxX + playerRadius;
-        else if (minPen === topPen) nz = b.minZ - playerRadius;
-        else nz = b.maxZ + playerRadius;
+    for (let i = 0; i < circles.length; i++) {
+      const c = circles[i];
+      const dx = nx - c.x;
+      const dz = nz - c.z;
+      const minDist = playerRadius + c.radius;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < minDist * minDist) {
+        const dist = Math.sqrt(distSq);
+        if (dist > 0.0001) {
+          const push = minDist - dist;
+          nx += (dx / dist) * push;
+          nz += (dz / dist) * push;
+        } else {
+          nx += minDist;
+        }
+        collided = true;
+        passHit = true;
       }
-      collided = true;
     }
+
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      if (b.active === false) continue;
+      const closestX = clamp(nx, b.minX, b.maxX);
+      const closestZ = clamp(nz, b.minZ, b.maxZ);
+      const dx = nx - closestX;
+      const dz = nz - closestZ;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < playerRadius * playerRadius) {
+        const dist = Math.sqrt(distSq);
+        if (dist > 0.0001) {
+          const push = playerRadius - dist;
+          nx += (dx / dist) * push;
+          nz += (dz / dist) * push;
+        } else {
+          const leftPen = Math.abs(nx - b.minX);
+          const rightPen = Math.abs(b.maxX - nx);
+          const topPen = Math.abs(nz - b.minZ);
+          const bottomPen = Math.abs(b.maxZ - nz);
+          const minPen = Math.min(leftPen, rightPen, topPen, bottomPen);
+          if (minPen === leftPen) nx = b.minX - playerRadius;
+          else if (minPen === rightPen) nx = b.maxX + playerRadius;
+          else if (minPen === topPen) nz = b.minZ - playerRadius;
+          else nz = b.maxZ + playerRadius;
+        }
+        collided = true;
+        passHit = true;
+      }
+    }
+
+    if (!passHit) break;
   }
 
   const radialDist = Math.hypot(nx, nz);
@@ -958,4 +967,23 @@ export function computeSpatialAudioMix(
     underwaterCutoff,
   };
 }
+
+/**
+ * Pure anti-stutter frame-delta smoother.
+ * Rejects tab-switch / GC spikes (>120ms), clamps to a safe simulation step,
+ * and gently low-pass filters jitter so motion, driving, and camera glide smoothly.
+ */
+export function stepSmoothedFrameDelta(prevSmoothedDt: number, rawElapsedMs: number): number {
+  if (!Number.isFinite(rawElapsedMs) || rawElapsedMs <= 0) {
+    return clamp(prevSmoothedDt || 1 / 60, 0.008, 0.042);
+  }
+  // If browser tab slept or hit a >120ms GC pause, hold a calm 1/60s step instead of teleporting!
+  if (rawElapsedMs > 120) {
+    return clamp(prevSmoothedDt || 1 / 60, 0.012, 0.033);
+  }
+  const clampedSec = clamp(rawElapsedMs / 1000, 0.006, 0.042);
+  const prev = clamp(prevSmoothedDt || clampedSec, 0.006, 0.042);
+  return prev * 0.72 + clampedSec * 0.28;
+}
+
 

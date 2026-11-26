@@ -1212,21 +1212,12 @@ export class AdventureAudio {
   public playThunderCrack(): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.sfxGain || this.muted) return;
+    if (!this.brownNoiseBuf) this.createNoiseBuffers(ctx);
     const now = ctx.currentTime;
-
     const dur = 2.2;
-    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < data.length; i++) {
-      const white = Math.random() * 2 - 1;
-      last = (last + 0.08 * white) / 1.08;
-      const env = Math.pow(1 - i / data.length, 1.8);
-      data[i] = last * 3.5 * env;
-    }
 
     const src = ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = this.brownNoiseBuf!;
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
@@ -1234,40 +1225,36 @@ export class AdventureAudio {
     filter.frequency.exponentialRampToValueAtTime(65, now + dur);
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.setValueAtTime(0.42, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
 
     src.connect(filter);
     filter.connect(gain);
     gain.connect(this.sfxGain);
-    src.start(now);
+    src.start(now, Math.random() * 0.5, dur);
   }
 
   public playUrnShatter(): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.sfxGain || this.muted) return;
+    if (!this.whiteNoiseBuf) this.createNoiseBuffers(ctx);
     const now = ctx.currentTime;
 
-    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.22), ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 2.2);
-    }
     const src = ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = this.whiteNoiseBuf!;
 
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
     hp.frequency.value = 1200;
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.28, now);
+    gain.gain.setValueAtTime(0.32, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
 
     src.connect(hp);
     hp.connect(gain);
     gain.connect(this.sfxGain);
-    src.start(now);
+    src.start(now, Math.random() * 1.2, 0.24);
 
     const chime = ctx.createOscillator();
     const cGain = ctx.createGain();
@@ -1326,25 +1313,21 @@ export class AdventureAudio {
   public playClimbGrip(): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.sfxGain || this.muted) return;
+    if (!this.pinkNoiseBuf) this.createNoiseBuffers(ctx);
     const now = ctx.currentTime;
-    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.09), ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, 1.9);
-    }
     const src = ctx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = this.pinkNoiseBuf!;
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.frequency.value = 1450;
     bp.Q.value = 2.0;
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.16, now);
+    gain.gain.setValueAtTime(0.18, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
     src.connect(bp);
     bp.connect(gain);
     gain.connect(this.sfxGain);
-    src.start(now);
+    src.start(now, Math.random() * 1.4, 0.1);
   }
 
   public playAmbientBirdCall(): void {

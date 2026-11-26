@@ -73,6 +73,7 @@ import {
   resolvePlayerCollisions,
   stepMonsterAi,
   stepSmoothCameraOrbit,
+  stepSmoothedFrameDelta,
   wrapAngleRad,
 } from './rules';
 import {
@@ -207,6 +208,8 @@ const _vec3B = new THREE.Vector3();
 const _vec3C = new THREE.Vector3();
 const _dummyObj = new THREE.Object3D();
 const _colorTmp = new THREE.Color();
+const _blendedFog = new THREE.Color();
+const _blendedSun = new THREE.Color();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -459,16 +462,20 @@ export class DarkJungleEngine {
   private lastPointerY = 0;
   private pointerMovedDist = 0;
 
-  // Loop
+  // Loop & Stability
   private paused = true;
   private disposed = false;
+  private contextLost = false;
   private rafId: number | null = null;
   private loopTimer: number | null = null;
   private needsRender = true;
   private lastTimestamp = 0;
+  private smoothedDt = 1 / 60;
   private hudEmitAccum = 0;
   private globalTime = 0;
   private worldBuilt = false;
+  private cachedActiveCircles: CircleObstacle[] = [];
+  private cachedActiveBoxes: BoxObstacle[] = [];
 
   constructor(container: HTMLElement, settings: GameSettings, callbacks: EngineCallbacks) {
     this.container = container;
@@ -492,6 +499,11 @@ export class DarkJungleEngine {
     this.buildParticlesAndAtmosphere();
     this.resetExpeditionState(null);
     this.bindEvents();
+
+    // Pre-compile WebGL shaders once on hardware GPUs to eliminate first-look camera stutters
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
 
     this.lastTimestamp = performance.now();
     this.renderSingleFrame();
@@ -2129,16 +2141,93 @@ export class DarkJungleEngine {
     this.paused = paused;
     this.audio.pauseAmbience(paused);
     if (paused) {
-      this.keys.clear();
-      this.isPointerDown = false;
+      this.clearStuckInputs();
       this.stopLoop();
-      if (this.needsRender) {
+      if (this.needsRender && !this.contextLost) {
         this.renderSingleFrame();
       }
     } else {
+      this.smoothedDt = 1 / 60;
       this.lastTimestamp = performance.now();
       this.scheduleNextFrame();
     }
+  }
+
+  public unstuckToSafeCamp(): void {
+    this.clearStuckInputs();
+    this.isClimbing = false;
+    this.climbTimer = 0;
+    this.isCrouching = false;
+    this.isUnderwater = false;
+    this.playerVy = 0;
+    this.playerGrounded = true;
+
+    // Pick nearest open regional camp clearing
+    let nearest = REGION_ANCHORS[0];
+    let bestDist = Infinity;
+    for (const anchor of REGION_ANCHORS) {
+      const d = Math.hypot(this.playerX - anchor.campX, this.playerZ - anchor.campZ);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = anchor;
+      }
+    }
+
+    if (this.activeVehicle === 'boat') {
+      const boat = this.boats[this.activeBoatIndex];
+      boat.x = BOAT_INITIAL_POS.x;
+      boat.z = BOAT_INITIAL_POS.z;
+      boat.yaw = -Math.PI / 2;
+      boat.speed = 0;
+      this.boatThrottleAbs = 0;
+      this.boatSteerAbs = 0;
+      this.boatHandbrake = false;
+      this.playerX = boat.x;
+      this.playerZ = boat.z;
+      this.playerY = WATER_LEVEL + 0.52;
+      this.playerYaw = boat.yaw;
+      this.showBanner('Unstuck: Boat returned to open bay channel', 2.8);
+    } else {
+      const isJungleBase = nearest.id === 'dark_jungle';
+      const rawSafeX = isJungleBase ? OPEN_WORLD_SPAWN.x : nearest.campX - 7.5;
+      const rawSafeZ = isJungleBase ? OPEN_WORLD_SPAWN.z : nearest.campZ + 2.5;
+      this.currentRegionId = nearest.id;
+      this.updateRegionStreaming(true);
+      const { circles, boxes } = this.getActiveCollisions();
+      const colRadius = this.activeVehicle === 'jeep' ? 1.65 : 0.6;
+      const resolved = resolvePlayerCollisions(rawSafeX, rawSafeZ, colRadius, circles, boxes);
+      const safeX = resolved.x;
+      const safeZ = resolved.z;
+      const safeY = getOpenWorldTerrainHeight(safeX, safeZ);
+      const faceYaw = isJungleBase
+        ? OPEN_WORLD_SPAWN.yaw
+        : Math.atan2(nearest.templeX - safeX, nearest.templeZ - safeZ);
+
+      this.playerX = safeX;
+      this.playerZ = safeZ;
+      this.playerY = safeY;
+      this.playerYaw = faceYaw;
+      if (this.activeVehicle === 'jeep') {
+        this.jeepX = safeX;
+        this.jeepZ = safeZ;
+        this.jeepYaw = faceYaw;
+        this.jeepSpeed = 0;
+        this.jeepThrottleAbs = 0;
+        this.jeepSteerAbs = 0;
+        this.jeepHandbrake = false;
+        this.playerY = safeY + 0.72;
+      }
+      const world = getWorldById(nearest.id);
+      this.showBanner(`Unstuck: Returned safely to ${world.zoneLabels.spawn}`, 2.8);
+    }
+
+    this.currentRegionId = getOpenWorldRegionAt(this.playerX, this.playerZ);
+    this.updateRegionStreaming(true);
+    this.camYaw = this.playerYaw;
+    this.camPitch = 0.24;
+    this.snapCameraImmediate();
+    this.syncVehicleTransforms(0);
+    this.emitHud();
   }
 
   public applySettings(next: GameSettings): void {
@@ -2150,8 +2239,10 @@ export class DarkJungleEngine {
       this.settings.musicVolume,
       this.settings.sfxVolume
     );
-    const baseDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
-    this.renderer.setPixelRatio(Math.min(2, baseDpr * this.graphicsConfig.renderScale));
+    const baseDpr = this.isSoftwareGl ? 0.65 : Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 0.65 : Math.min(2, baseDpr * this.graphicsConfig.renderScale)
+    );
     this.renderer.toneMappingExposure = this.graphicsConfig.exposure;
     this.cloudGroup.visible = this.graphicsConfig.cloudsEnabled;
     if (this.settings.weatherMode !== 'auto') {
@@ -2411,11 +2502,29 @@ export class DarkJungleEngine {
     this.jeepSteerAbs = 0;
     this.jeepHandbrake = false;
     this.audio.playVehicleExit('jeep');
-    // Place player cleanly beside driver's side
-    const sideX = Math.cos(this.jeepYaw) * 2.5;
-    const sideZ = -Math.sin(this.jeepYaw) * 2.5;
-    this.playerX = this.jeepX + sideX;
-    this.playerZ = this.jeepZ + sideZ;
+
+    // Pick a collision-free exit spot beside driver side, passenger side, or rear
+    const { circles, boxes } = this.getActiveCollisions();
+    const candidates = [
+      { x: this.jeepX + Math.cos(this.jeepYaw) * 2.6, z: this.jeepZ - Math.sin(this.jeepYaw) * 2.6 },
+      { x: this.jeepX - Math.cos(this.jeepYaw) * 2.6, z: this.jeepZ + Math.sin(this.jeepYaw) * 2.6 },
+      { x: this.jeepX - Math.sin(this.jeepYaw) * 3.4, z: this.jeepZ - Math.cos(this.jeepYaw) * 3.4 },
+    ];
+    let exitX = candidates[0].x;
+    let exitZ = candidates[0].z;
+    for (const c of candidates) {
+      const check = resolvePlayerCollisions(c.x, c.z, 0.55, circles, boxes);
+      if (!check.collided && getOpenWorldTerrainHeight(check.x, check.z) > WATER_LEVEL - 0.5) {
+        exitX = check.x;
+        exitZ = check.z;
+        break;
+      }
+      exitX = check.x;
+      exitZ = check.z;
+    }
+
+    this.playerX = exitX;
+    this.playerZ = exitZ;
     this.playerY = getOpenWorldTerrainHeight(this.playerX, this.playerZ);
     this.playerGrounded = true;
     this.showBanner('Exited Overland Jeep', 1.8);
@@ -2433,20 +2542,24 @@ export class DarkJungleEngine {
     // Look for nearest dry shoreline within 9m so disembarking near docks/beaches lands on dry ground!
     let bestX = boat.x + 2.6;
     let bestZ = boat.z;
-    for (let angle = 0; angle < Math.PI * 2; angle += Math.PI / 6) {
+    let foundDry = false;
+    for (let angle = 0; angle < Math.PI * 2 && !foundDry; angle += Math.PI / 6) {
       for (const dist of [3.5, 6.0, 8.5]) {
         const tx = boat.x + Math.cos(angle) * dist;
         const tz = boat.z + Math.sin(angle) * dist;
         if (!isOpenWorldBoatWater(tx, tz) && getOpenWorldTerrainHeight(tx, tz) > WATER_LEVEL + 0.15) {
           bestX = tx;
           bestZ = tz;
+          foundDry = true;
           break;
         }
       }
     }
-    this.playerX = bestX;
-    this.playerZ = bestZ;
-    this.playerY = Math.max(WATER_LEVEL - 0.1, getOpenWorldTerrainHeight(bestX, bestZ));
+    const { circles, boxes } = this.getActiveCollisions();
+    const resolved = resolvePlayerCollisions(bestX, bestZ, 0.55, circles, boxes);
+    this.playerX = resolved.x;
+    this.playerZ = resolved.z;
+    this.playerY = Math.max(WATER_LEVEL - 0.1, getOpenWorldTerrainHeight(this.playerX, this.playerZ));
     this.showBanner('Disembarked Expedition Boat', 1.8);
     this.emitHud();
   }
@@ -2605,26 +2718,100 @@ export class DarkJungleEngine {
     }
   }
 
+  private rebuildActiveCollisions(): void {
+    this.cachedActiveCircles.length = 0;
+    this.cachedActiveBoxes.length = 0;
+    for (const rt of this.regions.values()) {
+      if (!rt.streamedActive) continue;
+      for (let i = 0; i < rt.localCircles.length; i++) {
+        this.cachedActiveCircles.push(rt.localCircles[i]);
+      }
+      for (let i = 0; i < rt.localBoxes.length; i++) {
+        this.cachedActiveBoxes.push(rt.localBoxes[i]);
+      }
+    }
+  }
+
   private updateRegionStreaming(force = false): void {
     const activeIds = new Set(getStreamedRegionIds(this.playerX, this.playerZ));
+    let changed = force;
     for (const [id, rt] of this.regions) {
       const shouldShow = activeIds.has(id);
       if (force || rt.streamedActive !== shouldShow) {
         rt.streamedActive = shouldShow;
         rt.chunkGroup.visible = shouldShow;
+        changed = true;
       }
     }
+    if (changed) {
+      this.rebuildActiveCollisions();
+    }
   }
+
+  private clearStuckInputs(): void {
+    this.keys.clear();
+    this.isPointerDown = false;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.touchSprint = false;
+    this.jeepThrottleAbs = 0;
+    this.jeepSteerAbs = 0;
+    this.jeepHandbrake = false;
+    this.boatThrottleAbs = 0;
+    this.boatSteerAbs = 0;
+    this.boatHandbrake = false;
+  }
+
+  private onWindowBlur = (): void => {
+    this.clearStuckInputs();
+  };
+
+  private onVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.clearStuckInputs();
+    } else {
+      this.smoothedDt = 1 / 60;
+      this.lastTimestamp = performance.now();
+    }
+  };
+
+  private onPointerCancel = (): void => {
+    this.isPointerDown = false;
+  };
+
+  private onContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.clearStuckInputs();
+    this.stopLoop();
+  };
+
+  private onContextRestored = (): void => {
+    this.contextLost = false;
+    this.smoothedDt = 1 / 60;
+    this.lastTimestamp = performance.now();
+    this.needsRender = true;
+    if (!this.paused && !this.disposed) {
+      this.scheduleNextFrame();
+    } else if (!this.disposed) {
+      this.renderSingleFrame();
+    }
+  };
 
   private bindEvents(): void {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
     const el = this.renderer.domElement;
     el.addEventListener('pointerdown', this.onPointerDown);
     el.addEventListener('wheel', this.onWheel, { passive: false });
+    el.addEventListener('webglcontextlost', this.onContextLost, false);
+    el.addEventListener('webglcontextrestored', this.onContextRestored, false);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
   }
 
   private onResize = (): void => {
@@ -2735,7 +2922,7 @@ export class DarkJungleEngine {
   }
 
   private renderSingleFrame(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     this.renderer.render(this.scene, this.camera);
     this.needsRender = false;
   }
@@ -2755,13 +2942,16 @@ export class DarkJungleEngine {
       }, 90);
       return;
     }
+    let polls = 0;
+    const maxPolls = 25;
     const poll = () => {
-      if (this.disposed || this.paused) {
+      if (this.disposed || this.paused || this.contextLost) {
         gl.deleteSync(sync);
         return;
       }
+      polls++;
       const status = gl.clientWaitSync(sync, 0, 0);
-      if (status === gl.TIMEOUT_EXPIRED) {
+      if (status === gl.TIMEOUT_EXPIRED && polls < maxPolls) {
         this.loopTimer = window.setTimeout(() => {
           this.loopTimer = null;
           poll();
@@ -2781,11 +2971,11 @@ export class DarkJungleEngine {
   }
 
   private scheduleNextFrame(): void {
-    if (this.disposed || this.paused) return;
+    if (this.disposed || this.paused || this.contextLost) return;
     if (this.rafId !== null || this.loopTimer !== null) return;
     this.afterDraw(() => {
       this.rafId = null;
-      if (!this.disposed && !this.paused) {
+      if (!this.disposed && !this.paused && !this.contextLost) {
         this.loop(performance.now());
       }
     });
@@ -2793,19 +2983,21 @@ export class DarkJungleEngine {
 
   private loop = (timestamp: number): void => {
     this.rafId = null;
-    if (this.disposed || this.paused) return;
+    if (this.disposed || this.paused || this.contextLost) return;
 
-    const rawDt = Math.min(0.05, Math.max(0.001, (timestamp - this.lastTimestamp) / 1000));
+    const elapsedMs = Math.max(0, timestamp - this.lastTimestamp);
     this.lastTimestamp = timestamp;
+    this.smoothedDt = stepSmoothedFrameDelta(this.smoothedDt, elapsedMs);
+    const dt = this.smoothedDt;
 
     if (!this.outcomeTriggered) {
       if (this.hitstopTimer > 0) {
-        this.hitstopTimer -= rawDt;
+        this.hitstopTimer -= dt;
       } else {
-        this.stepSimulation(rawDt);
+        this.stepSimulation(dt);
       }
     } else {
-      this.updateCamera(rawDt);
+      this.updateCamera(dt);
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -2920,9 +3112,9 @@ export class DarkJungleEngine {
     this.evaluateInteractionPrompt();
     this.updateCamera(dt);
 
-    // 6. Emit throttled HUD snapshot (~12 Hz)
+    // 6. Emit throttled HUD snapshot (10 Hz) to keep React reconciliation lightweight
     this.hudEmitAccum += dt;
-    if (this.hudEmitAccum >= 0.08) {
+    if (this.hudEmitAccum >= 0.1) {
       this.hudEmitAccum = 0;
       this.emitHud();
     }
@@ -3000,14 +3192,7 @@ export class DarkJungleEngine {
   }
 
   private getActiveCollisions(): { circles: CircleObstacle[]; boxes: BoxObstacle[] } {
-    const circles: CircleObstacle[] = [];
-    const boxes: BoxObstacle[] = [];
-    for (const rt of this.regions.values()) {
-      if (!rt.streamedActive) continue;
-      circles.push(...rt.localCircles);
-      boxes.push(...rt.localBoxes);
-    }
-    return { circles, boxes };
+    return { circles: this.cachedActiveCircles, boxes: this.cachedActiveBoxes };
   }
 
   private stepJeepDriving(dt: number): void {
@@ -3714,9 +3899,11 @@ export class DarkJungleEngine {
   }
 
   private updateParticles(dt: number): void {
+    let anyParticleChanged = false;
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       const p = this.particles[i];
       if (!p.active) continue;
+      anyParticleChanged = true;
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.active = false;
@@ -3737,8 +3924,10 @@ export class DarkJungleEngine {
       this.particleMesh.setMatrixAt(i, _dummyObj.matrix);
       this.particleMesh.setColorAt(i, p.color);
     }
-    this.particleMesh.instanceMatrix.needsUpdate = true;
-    if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+    if (anyParticleChanged) {
+      this.particleMesh.instanceMatrix.needsUpdate = true;
+      if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+    }
 
     // Ambient regional fireflies / dust / snow drifting around player
     const t = this.globalTime;
@@ -3778,29 +3967,29 @@ export class DarkJungleEngine {
       }
     }
 
-    // Smoothly blend biome fog & sunlight colors across all 6 regions!
+    // Smoothly blend biome fog & sunlight colors across all 6 regions (zero GC allocations)
     const weights = getOpenWorldBiomeWeights(this.playerX, this.playerZ);
     const primaryWorld = getWorldById(this.currentRegionId);
-    const blendedFog = new THREE.Color(0, 0, 0);
-    const blendedSun = new THREE.Color(0, 0, 0);
+    _blendedFog.setRGB(0, 0, 0);
+    _blendedSun.setRGB(0, 0, 0);
     let blendedDensity = 0;
     for (const w of GAME_WORLDS) {
       const wt = weights[w.id];
       _colorTmp.setHex(w.theme.fogHex);
-      blendedFog.r += _colorTmp.r * wt;
-      blendedFog.g += _colorTmp.g * wt;
-      blendedFog.b += _colorTmp.b * wt;
+      _blendedFog.r += _colorTmp.r * wt;
+      _blendedFog.g += _colorTmp.g * wt;
+      _blendedFog.b += _colorTmp.b * wt;
       _colorTmp.setHex(w.theme.sunHex);
-      blendedSun.r += _colorTmp.r * wt;
-      blendedSun.g += _colorTmp.g * wt;
-      blendedSun.b += _colorTmp.b * wt;
+      _blendedSun.r += _colorTmp.r * wt;
+      _blendedSun.g += _colorTmp.g * wt;
+      _blendedSun.b += _colorTmp.b * wt;
       blendedDensity += w.theme.fogDensity * wt;
     }
 
     const dynamicTheme = {
       ...primaryWorld.theme,
-      fogHex: blendedFog.getHex(),
-      sunHex: blendedSun.getHex(),
+      fogHex: _blendedFog.getHex(),
+      sunHex: _blendedSun.getHex(),
       fogDensity: blendedDensity,
     };
 
@@ -3861,13 +4050,16 @@ export class DarkJungleEngine {
       beam.visible = beamOpacity > 0.005;
     }
 
-    // Position sun light relative to player for crisp shadows anywhere on the 960m map!
+    // Snap sun light anchor to 1.5m grid so shadows stay rock-steady without per-frame texel shimmer
+    const snapX = Math.round(this.playerX / 1.5) * 1.5;
+    const snapY = Math.round(this.playerY / 1.5) * 1.5;
+    const snapZ = Math.round(this.playerZ / 1.5) * 1.5;
     const sunRadius = 110;
-    const sunX = this.playerX + Math.cos(lighting.sunAngleRad) * sunRadius;
+    const sunX = snapX + Math.cos(lighting.sunAngleRad) * sunRadius;
     const sunY = Math.max(24, Math.sin(lighting.sunAngleRad) * sunRadius);
-    const sunZ = this.playerZ + 48;
+    const sunZ = snapZ + 48;
     this.sunLight.position.set(sunX, sunY, sunZ);
-    this.sunLight.target.position.set(this.playerX, this.playerY, this.playerZ);
+    this.sunLight.target.position.set(snapX, snapY, snapZ);
     this.sunLight.target.updateMatrixWorld();
     this.sunLight.color.setHex(lighting.sunTintHex);
     this.sunLight.intensity =
@@ -3905,11 +4097,18 @@ export class DarkJungleEngine {
     if (this.terrainMatRef) this.terrainMatRef.roughness = 0.9 - this.wetnessLevel * 0.32;
     if (this.stoneMatRef) this.stoneMatRef.roughness = 0.84 - this.wetnessLevel * 0.35;
 
-    // Gentle foliage wind sway
+    // Gentle foliage wind sway (distance-culled to nearby trees within 115m for smooth frame pacing)
     if (this.graphicsConfig.windSwayEnabled) {
       const sway = Math.sin(this.globalTime * 1.8) * 0.025 * this.currentWindStrength;
-      for (const f of this.heroFoliageMeshes) {
-        f.rotation.z = sway;
+      const px = this.playerX;
+      const pz = this.playerZ;
+      for (let i = 0; i < this.heroFoliageMeshes.length; i++) {
+        const f = this.heroFoliageMeshes[i];
+        const dx = f.position.x - px;
+        const dz = f.position.z - pz;
+        if (dx * dx + dz * dz < 13225) {
+          f.rotation.z = sway;
+        }
       }
     }
 
@@ -4549,10 +4748,15 @@ export class DarkJungleEngine {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     this.renderer.domElement.removeEventListener('wheel', this.onWheel);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.audio.dispose();
     this.renderer.dispose();
   }
